@@ -31,6 +31,7 @@ export interface VadConfig {
   pre_speech_chunks: number;
   noise_gate_threshold: number;
   max_recording_duration_secs: number;
+  chunk_interval_secs?: number; // Interval for periodic chunk emission (0 = disabled)
 }
 
 // OPTIMIZED VAD defaults - matches backend exactly for perfect performance
@@ -70,6 +71,7 @@ export function useSystemAudio() {
   const globalShortcuts = useGlobalShortcuts();
   const [isPopoverOpen, setIsPopoverOpen] = useState(false);
   const [capturing, setCapturing] = useState(false);
+  const [skipPopoverMode, setSkipPopoverMode] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isAIProcessing, setIsAIProcessing] = useState(false);
   const [lastTranscription, setLastTranscription] = useState<string>("");
@@ -85,6 +87,11 @@ export function useSystemAudio() {
   const [isContinuousMode, setIsContinuousMode] = useState<boolean>(false);
   const [isRecordingInContinuousMode, setIsRecordingInContinuousMode] =
     useState<boolean>(false);
+
+  // Phone Assist periodic chunk mode states
+  const [isPeriodicMode, setIsPeriodicMode] = useState<boolean>(false);
+  const [accumulatedTranscription, setAccumulatedTranscription] = useState<string>("");
+  const [periodicChunkCount, setPeriodicChunkCount] = useState<number>(0);
 
   const [conversation, setConversation] = useState<ChatConversation>({
     id: "",
@@ -110,6 +117,22 @@ export function useSystemAudio() {
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const isSavingRef = useRef<boolean>(false);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const skipPopoverModeRef = useRef<boolean>(false);
+  const capturingRef = useRef<boolean>(false);
+  const selectedSttProviderRef = useRef(selectedSttProvider);
+  const allSttProvidersRef = useRef(allSttProviders);
+
+  useEffect(() => {
+    capturingRef.current = capturing;
+  }, [capturing]);
+
+  useEffect(() => {
+    selectedSttProviderRef.current = selectedSttProvider;
+  }, [selectedSttProvider]);
+
+  useEffect(() => {
+    allSttProvidersRef.current = allSttProviders;
+  }, [allSttProviders]);
 
   // Load context settings and VAD config from localStorage on mount
   useEffect(() => {
@@ -216,6 +239,127 @@ export function useSystemAudio() {
     };
   }, []);
 
+  // Handle periodic chunk events (Phone Assist mode - 5 second chunks)
+  useEffect(() => {
+    let chunkUnlisten: (() => void) | undefined;
+    let periodicStartUnlisten: (() => void) | undefined;
+    let periodicStopUnlisten: (() => void) | undefined;
+
+    const setupPeriodicListeners = async () => {
+      try {
+        // Periodic capture started
+        periodicStartUnlisten = await listen("periodic-capture-started", (event) => {
+          const intervalSecs = event.payload as number;
+          console.log(`Periodic capture started with ${intervalSecs}s interval`);
+          setIsPeriodicMode(true);
+          setAccumulatedTranscription("");
+          setPeriodicChunkCount(0);
+        });
+
+        // Periodic capture stopped
+        periodicStopUnlisten = await listen("periodic-capture-stopped", () => {
+          console.log("Periodic capture stopped");
+          setIsPeriodicMode(false);
+        });
+
+        // Handle speech chunks
+        chunkUnlisten = await listen("speech-chunk", async (event) => {
+          try {
+            console.log("[Phone Assist] Received speech-chunk event");
+            
+            const payload = event.payload as {
+              audio: string;
+              chunk_number: number;
+              elapsed_secs: number;
+              is_final?: boolean;
+            };
+
+            console.log(`[Phone Assist] Chunk #${payload.chunk_number}, elapsed: ${payload.elapsed_secs}s, audio size: ${payload.audio.length} chars`);
+
+            const base64Audio = payload.audio;
+            // Convert to blob
+            const binaryString = atob(base64Audio);
+            const bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+              bytes[i] = binaryString.charCodeAt(i);
+            }
+            const audioBlob = new Blob([bytes], { type: "audio/wav" });
+            console.log(`[Phone Assist] Audio blob created, size: ${audioBlob.size} bytes`);
+
+            const usePluelyAPI = await shouldUsePluelyAPI();
+            const stt = selectedSttProviderRef.current;
+            const providers = allSttProvidersRef.current;
+
+            if (!capturingRef.current) {
+              return;
+            }
+
+            if (!stt.provider && !usePluelyAPI) {
+              console.warn("[Phone Assist] No speech provider for periodic chunk");
+              return;
+            }
+
+            const providerConfig = providers.find(
+              (p) => p.id === stt.provider
+            );
+
+            console.log(`[Phone Assist] Using STT provider: ${stt.provider}, usePluelyAPI: ${usePluelyAPI}`);
+
+            if (!providerConfig && !usePluelyAPI) {
+              console.warn("[Phone Assist] Speech provider config not found for periodic chunk");
+              return;
+            }
+
+            setIsProcessing(true);
+
+            try {
+              console.log("[Phone Assist] Calling fetchSTT...");
+              const transcription = await fetchSTT({
+                provider: providerConfig,
+                selectedProvider: stt,
+                audio: audioBlob,
+              });
+
+              console.log(`[Phone Assist] Transcription result: "${transcription}"`);
+
+              if (transcription.trim()) {
+                // Append to accumulated transcription with space separator
+                setAccumulatedTranscription((prev) => {
+                  const newText = prev ? `${prev} ${transcription.trim()}` : transcription.trim();
+                  console.log(`[Phone Assist] Accumulated transcription updated: "${newText}"`);
+                  // Also update lastTranscription to show the full accumulated text
+                  setLastTranscription(newText);
+                  return newText;
+                });
+                setPeriodicChunkCount((prev) => prev + 1);
+                setError("");
+              } else {
+                console.log("[Phone Assist] Empty transcription received");
+              }
+            } catch (sttError: any) {
+              console.error("[Phone Assist] Periodic chunk STT Error:", sttError);
+              setError(`STT Error: ${sttError.message || sttError}`);
+            }
+          } catch (err) {
+            console.error("[Phone Assist] Failed to process speech chunk:", err);
+          } finally {
+            setIsProcessing(false);
+          }
+        });
+      } catch (err) {
+        console.error("Failed to setup periodic chunk listeners:", err);
+      }
+    };
+
+    setupPeriodicListeners();
+
+    return () => {
+      if (chunkUnlisten) chunkUnlisten();
+      if (periodicStartUnlisten) periodicStartUnlisten();
+      if (periodicStopUnlisten) periodicStopUnlisten();
+    };
+  }, []);
+
   // Handle single speech detection event (both VAD and continuous modes)
   useEffect(() => {
     let speechUnlisten: (() => void) | undefined;
@@ -276,19 +420,23 @@ export function useSystemAudio() {
                 setLastTranscription(transcription);
                 setError("");
 
-                const effectiveSystemPrompt = useSystemPrompt
-                  ? systemPrompt || DEFAULT_SYSTEM_PROMPT
-                  : contextContent || DEFAULT_SYSTEM_PROMPT;
+                // Skip AI processing if in skipPopoverMode (Phone Assist mode)
+                // Phone Assist will handle the transcription separately
+                if (!skipPopoverModeRef.current) {
+                  const effectiveSystemPrompt = useSystemPrompt
+                    ? systemPrompt || DEFAULT_SYSTEM_PROMPT
+                    : contextContent || DEFAULT_SYSTEM_PROMPT;
 
-                const previousMessages = conversation.messages.map((msg) => {
-                  return { role: msg.role, content: msg.content };
-                });
+                  const previousMessages = conversation.messages.map((msg) => {
+                    return { role: msg.role, content: msg.content };
+                  });
 
-                await processWithAI(
-                  transcription,
-                  effectiveSystemPrompt,
-                  previousMessages
-                );
+                  await processWithAI(
+                    transcription,
+                    effectiveSystemPrompt,
+                    previousMessages
+                  );
+                }
               } else {
                 setError("Received empty transcription");
               }
@@ -550,7 +698,7 @@ export function useSystemAudio() {
     [selectedAIProvider, allAiProviders, conversation.messages]
   );
 
-  const startCapture = useCallback(async () => {
+  const startCapture = useCallback(async (options?: { skipPopover?: boolean }) => {
     try {
       setError("");
 
@@ -574,7 +722,12 @@ export function useSystemAudio() {
       });
 
       setCapturing(true);
-      setIsPopoverOpen(true);
+      if (options?.skipPopover) {
+        setSkipPopoverMode(true);
+        skipPopoverModeRef.current = true;
+      } else {
+        setIsPopoverOpen(true);
+      }
       setIsContinuousMode(isContinuous);
       setRecordingProgress(0);
 
@@ -605,7 +758,7 @@ export function useSystemAudio() {
     }
   }, [vadConfig, selectedAudioDevices.output.id]);
 
-  const stopCapture = useCallback(async () => {
+  const stopCapture = useCallback(async (options?: { preserveTranscription?: boolean }) => {
     try {
       // Abort any ongoing AI requests
       if (abortControllerRef.current) {
@@ -616,14 +769,19 @@ export function useSystemAudio() {
       // Stop the audio capture
       await invoke<string>("stop_system_audio_capture");
 
-      // Reset ALL states
+      // Reset states
       setCapturing(false);
+      setSkipPopoverMode(false);
+      skipPopoverModeRef.current = false;
       setIsProcessing(false);
       setIsAIProcessing(false);
       setIsContinuousMode(false);
       setIsRecordingInContinuousMode(false);
       setRecordingProgress(0);
-      setLastTranscription("");
+      // Preserve transcription if requested (for Phone Assist mode)
+      if (!options?.preserveTranscription) {
+        setLastTranscription("");
+      }
       setLastAIResponse("");
       setError("");
       setIsPopoverOpen(false);
@@ -655,6 +813,96 @@ export function useSystemAudio() {
     }
   }, [isContinuousMode]);
 
+  // Start periodic capture for Phone Assist mode (5-second chunks)
+  const startPeriodicCapture = useCallback(async () => {
+    try {
+      setError("");
+
+      const hasAccess = await invoke<boolean>("check_system_audio_access");
+      if (!hasAccess) {
+        setSetupRequired(true);
+        setError("System audio access required");
+        return;
+      }
+
+      // Stop any existing capture
+      await invoke<string>("stop_system_audio_capture");
+
+      // Reset accumulated transcription
+      setAccumulatedTranscription("");
+      setPeriodicChunkCount(0);
+      setLastTranscription("");
+
+      setCapturing(true);
+      setSkipPopoverMode(true);
+      skipPopoverModeRef.current = true;
+      setIsPeriodicMode(true);
+
+      const deviceId =
+        selectedAudioDevices.output.id !== "default"
+          ? selectedAudioDevices.output.id
+          : null;
+
+      console.log("[Phone Assist] Starting periodic capture with device:", deviceId || "default");
+      console.log("[Phone Assist] Selected audio devices:", selectedAudioDevices);
+
+      // Start capture with periodic chunk config (5 seconds)
+      const periodicVadConfig = {
+        ...vadConfig,
+        enabled: false, // Disable VAD for periodic mode
+        chunk_interval_secs: 5, // 5 second chunks
+      };
+
+      await invoke<string>("start_system_audio_capture", {
+        vadConfig: periodicVadConfig,
+        deviceId: deviceId,
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      setError(errorMessage);
+      console.error("Start periodic capture error:", err);
+    }
+  }, [vadConfig, selectedAudioDevices.output.id]);
+
+  // Stop periodic capture (Phone Assist mode)
+  const stopPeriodicCapture = useCallback(async (options?: { preserveTranscription?: boolean }) => {
+    try {
+      // Trigger manual stop for periodic mode
+      await invoke("manual_stop_periodic");
+
+      // Small delay to allow final chunk to be processed
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      // Stop the audio capture
+      await invoke<string>("stop_system_audio_capture");
+
+      // Reset states
+      setCapturing(false);
+      setSkipPopoverMode(false);
+      skipPopoverModeRef.current = false;
+      setIsPeriodicMode(false);
+      setIsProcessing(false);
+
+      // Preserve transcription if requested
+      if (!options?.preserveTranscription) {
+        setLastTranscription("");
+        setAccumulatedTranscription("");
+      }
+      setError("");
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      setError(`Failed to stop periodic capture: ${errorMessage}`);
+      console.error("Stop periodic capture error:", err);
+    }
+  }, []);
+
+  // Clear accumulated transcription
+  const clearAccumulatedTranscription = useCallback(() => {
+    setAccumulatedTranscription("");
+    setLastTranscription("");
+    setPeriodicChunkCount(0);
+  }, []);
+
   const handleSetup = useCallback(async () => {
     try {
       const platform = navigator.platform.toLowerCase();
@@ -681,6 +929,10 @@ export function useSystemAudio() {
   }, [startCapture]);
 
   useEffect(() => {
+    // Don't auto-open popover if skipPopoverMode is active (Phone Assist mode)
+    if (skipPopoverMode) {
+      return;
+    }
     const shouldOpenPopover =
       capturing ||
       setupRequired ||
@@ -696,6 +948,7 @@ export function useSystemAudio() {
     lastAIResponse,
     error,
     resizeWindow,
+    skipPopoverMode,
   ]);
 
   useEffect(() => {
@@ -924,5 +1177,12 @@ export function useSystemAudio() {
     ignoreContinuousRecording,
     // Scroll area ref for keyboard navigation
     scrollAreaRef,
+    // Periodic capture (Phone Assist mode)
+    isPeriodicMode,
+    accumulatedTranscription,
+    periodicChunkCount,
+    startPeriodicCapture,
+    stopPeriodicCapture,
+    clearAccumulatedTranscription,
   };
 }
