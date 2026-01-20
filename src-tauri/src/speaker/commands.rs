@@ -26,6 +26,10 @@ pub struct VadConfig {
     pub pre_speech_chunks: usize,
     pub noise_gate_threshold: f32,
     pub max_recording_duration_secs: u64,
+    /// Interval in seconds for periodic chunk emission (0 = disabled)
+    /// When > 0, audio is emitted every N seconds without stopping capture
+    #[serde(default)]
+    pub chunk_interval_secs: u64,
 }
 
 impl Default for VadConfig {
@@ -40,6 +44,7 @@ impl Default for VadConfig {
             pre_speech_chunks: 12,  // ~0.27s - enough to catch word start
             noise_gate_threshold: 0.003, // Stronger noise filtering
             max_recording_duration_secs: 180, // 3 minutes default
+            chunk_interval_secs: 0, // Disabled by default
         }
     }
 }
@@ -109,7 +114,10 @@ pub async fn start_system_audio_capture(
 
     let state_clone = app.state::<crate::AudioState>();
     let task = tokio::spawn(async move {
-        if vad_config.enabled {
+        if vad_config.chunk_interval_secs > 0 {
+            // Periodic chunk mode - emit audio every N seconds without stopping
+            run_periodic_chunk_capture(app_clone.clone(), stream, sr, vad_config).await;
+        } else if vad_config.enabled {
             run_vad_capture(app_clone.clone(), stream, sr, vad_config).await;
         } else {
             run_continuous_capture(app_clone.clone(), stream, sr, vad_config).await;
@@ -254,6 +262,126 @@ async fn run_vad_capture(
             }
         }
     }
+}
+
+// Periodic chunk capture - emits audio every N seconds without stopping
+// Used for Phone Assist mode where continuous transcription is needed
+async fn run_periodic_chunk_capture(
+    app: AppHandle,
+    stream: impl StreamExt<Item = f32> + Unpin,
+    sr: u32,
+    config: VadConfig,
+) {
+    let mut stream = stream;
+    let chunk_samples = (sr as u64 * config.chunk_interval_secs) as usize;
+    let max_total_samples = (sr as u64 * config.max_recording_duration_secs) as usize;
+    
+    // Buffer for current chunk
+    let mut chunk_buffer: Vec<f32> = Vec::with_capacity(chunk_samples);
+    let mut total_samples: usize = 0;
+    let start_time = Instant::now();
+    
+    // Atomic flag for manual stop
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag_for_listener = stop_flag.clone();
+    
+    // Listen for manual stop event
+    let stop_listener = app.listen("manual-stop-periodic", move |_| {
+        stop_flag_for_listener.store(true, Ordering::Release);
+    });
+    
+    // Emit periodic capture started
+    let _ = app.emit("periodic-capture-started", config.chunk_interval_secs);
+    
+    println!("[Periodic] Starting capture loop, chunk_samples: {}, sample_rate: {}", chunk_samples, sr);
+    
+    loop {
+        // Check stop flag
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        
+        // Check max duration
+        if total_samples >= max_total_samples {
+            break;
+        }
+        
+        tokio::select! {
+            sample_opt = stream.next() => {
+                match sample_opt {
+                    Some(sample) => {
+                        if stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        
+                        chunk_buffer.push(sample);
+                        total_samples += 1;
+                        
+                        // Check if we have a full chunk
+                        if chunk_buffer.len() >= chunk_samples {
+                            // Calculate audio metrics for debugging
+                            let (rms, peak) = calculate_audio_metrics(&chunk_buffer);
+                            println!("[Periodic] Chunk audio metrics - RMS: {:.6}, Peak: {:.6}", rms, peak);
+                            
+                            // Skip noise gate for periodic mode - we want all audio
+                            // let cleaned_audio = apply_noise_gate(&chunk_buffer, config.noise_gate_threshold);
+                            let normalized_audio = normalize_audio_level(&chunk_buffer, 0.1);
+                            
+                            match samples_to_wav_b64(sr, &normalized_audio) {
+                                Ok(b64) => {
+                                    let chunk_number = total_samples / chunk_samples;
+                                    let _ = app.emit("speech-chunk", serde_json::json!({
+                                        "audio": b64,
+                                        "chunk_number": chunk_number,
+                                        "elapsed_secs": start_time.elapsed().as_secs()
+                                    }));
+                                }
+                                Err(e) => {
+                                    error!("Failed to encode periodic chunk: {}", e);
+                                    let _ = app.emit("audio-encoding-error", e);
+                                }
+                            }
+                            
+                            // Clear buffer for next chunk (no data loss - seamless)
+                            chunk_buffer.clear();
+                        }
+                    }
+                    None => {
+                        warn!("Audio stream ended unexpectedly in periodic mode");
+                        break;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(tokio::time::Duration::from_millis(10)) => {
+                // Periodic check for stop flag
+            }
+        }
+    }
+    
+    // Clean up event listener
+    app.unlisten(stop_listener);
+    
+    // Emit any remaining audio in buffer (partial chunk)
+    if !chunk_buffer.is_empty() {
+        let cleaned_audio = apply_noise_gate(&chunk_buffer, config.noise_gate_threshold);
+        let normalized_audio = normalize_audio_level(&cleaned_audio, 0.1);
+        
+        match samples_to_wav_b64(sr, &normalized_audio) {
+            Ok(b64) => {
+                let _ = app.emit("speech-chunk", serde_json::json!({
+                    "audio": b64,
+                    "chunk_number": (total_samples / chunk_samples) + 1,
+                    "elapsed_secs": start_time.elapsed().as_secs(),
+                    "is_final": true
+                }));
+            }
+            Err(e) => {
+                error!("Failed to encode final periodic chunk: {}", e);
+            }
+        }
+    }
+    
+    let _ = app.emit("periodic-capture-stopped", total_samples);
 }
 
 // Continuous capture (VAD disabled)
@@ -501,8 +629,36 @@ pub async fn manual_stop_continuous(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Manual stop for periodic chunk recording (Phone Assist mode)
+#[tauri::command]
+pub async fn manual_stop_periodic(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit("manual-stop-periodic", ());
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+
+    Ok(())
+}
+
 #[tauri::command]
 pub fn check_system_audio_access(_app: AppHandle) -> Result<bool, String> {
+    // On macOS, system audio capture requires Screen Recording permission
+    // The tap will work but return silent data without this permission
+    #[cfg(target_os = "macos")]
+    {
+        // Check Screen Recording permission using CoreGraphics
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGPreflightScreenCaptureAccess() -> bool;
+        }
+        
+        let has_screen_recording = unsafe { CGPreflightScreenCaptureAccess() };
+        if !has_screen_recording {
+            error!("Screen Recording permission not granted - system audio will be silent");
+            return Ok(false);
+        }
+    }
+    
+    // Also verify the audio tap can be created
     match SpeakerInput::new() {
         Ok(_) => Ok(true),
         Err(e) => {
@@ -516,6 +672,14 @@ pub fn check_system_audio_access(_app: AppHandle) -> Result<bool, String> {
 pub async fn request_system_audio_access(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        app.shell()
+            .command("open")
+            .args(["x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"])
+            .spawn()
+            .map_err(|e| {
+                error!("Failed to open system preferences: {}", e);
+                e.to_string()
+            })?;
         app.shell()
             .command("open")
             .args(["x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"])

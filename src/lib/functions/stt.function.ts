@@ -185,7 +185,8 @@ export async function fetchSTT(params: STTParams): Promise<string> {
       body = JSON.stringify(deepVariableReplacer(dataObj, allVariables));
     }
 
-    const fetchFunction = url?.includes("http") ? fetch : tauriFetch;
+    // Use tauriFetch for external APIs to bypass CORS restrictions
+    const fetchFunction = tauriFetch;
 
     // Send request
     let response: Response;

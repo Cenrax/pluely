@@ -116,8 +116,11 @@ export const AppProvider = ({ children }: { children: ReactNode }) => {
     provider: string;
     variables: Record<string, string>;
   }>({
-    provider: "",
-    variables: {},
+    provider: "openai-whisper",
+    variables: { 
+      API_KEY: import.meta.env.VITE_OPENAI_WHISPER_API_KEY || "", 
+      MODEL: import.meta.env.VITE_OPENAI_WHISPER_MODEL || "whisper-1" 
+    },
   });
 
   const [screenshotConfiguration, setScreenshotConfiguration] =

@@ -54,6 +54,27 @@ pub fn get_input_devices() -> Result<Vec<AudioDevice>> {
     Ok(devices)
 }
 
+/// Find BlackHole virtual audio device if installed
+pub fn find_blackhole_device() -> Option<ca::Device> {
+    let all_devices = ca::System::devices().ok()?;
+    
+    for device in all_devices.into_iter() {
+        if let Ok(name) = device.name() {
+            let name_str = name.to_string();
+            if name_str.contains("BlackHole") {
+                // Check if it has input streams (we capture from BlackHole as input)
+                if let Ok(cfg) = device.input_stream_cfg() {
+                    if cfg.number_buffers() > 0 {
+                        println!("[DEBUG] Found BlackHole device: {}", name_str);
+                        return Some(device);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn get_output_devices() -> Result<Vec<AudioDevice>> {
     let mut devices = Vec::new();
 
@@ -184,17 +205,27 @@ impl SpeakerInput {
 
         let output_uid = output_device.uid()?;
 
+        // Get the output stream configuration to find the correct stream index
+        let stream_cfg = output_device.output_stream_cfg()?;
+        println!("[DEBUG] Output stream cfg: {:?}, buffers: {}", stream_cfg, stream_cfg.number_buffers());
+
         let sub_device = cf::DictionaryOf::with_keys_values(
             &[ca::sub_device_keys::uid()],
             &[output_uid.as_type_ref()],
         );
 
-        let tap_desc = ca::TapDesc::with_mono_global_tap_excluding_processes(&ns::Array::new());
+        // Use stereo global tap that excludes no processes - this captures all system audio
+        // This matches the cidre example exactly
+        let tap_desc = ca::TapDesc::with_stereo_global_tap_excluding_processes(&ns::Array::new());
         let tap = tap_desc.create_process_tap()?;
+        let tap_uid = tap.uid()?;
+
+        println!("[DEBUG] Output Device UID: {}, Tap UID: {}", output_uid, tap_uid);
+        println!("[DEBUG] Tap ASBD: {:?}", tap.asbd());
 
         let sub_tap = cf::DictionaryOf::with_keys_values(
             &[ca::sub_device_keys::uid()],
-            &[tap.uid().unwrap().as_type_ref()],
+            &[tap_uid.as_type_ref()],
         );
 
         let agg_desc = cf::DictionaryOf::with_keys_values(
@@ -212,7 +243,7 @@ impl SpeakerInput {
                 cf::Boolean::value_true().as_type_ref(),
                 cf::Boolean::value_false(),
                 cf::Boolean::value_true(),
-                cf::str!(c"system-audio-tap"), // Simplified name
+                cf::str!(c"system-audio-tap"),
                 &output_uid,
                 &cf::Uuid::new().to_cf_string(),
                 &cf::ArrayOf::from_slice(&[sub_device.as_ref()]),
@@ -227,6 +258,7 @@ impl SpeakerInput {
         &self,
         ctx: &mut Box<Ctx>,
     ) -> Result<ca::hardware::StartedDevice<ca::AggregateDevice>> {
+        // Use AudioBufList<1> matching the cidre example exactly
         extern "C" fn proc(
             device: ca::Device,
             _now: &cat::AudioTimeStamp,
@@ -245,18 +277,51 @@ impl SpeakerInput {
                 Ordering::Release,
             );
 
+            let num_buffers = input_data.number_buffers as usize;
+            
+            // Debug: log buffer info and raw data sample
+            static DEBUG_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let count = DEBUG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count % 100 == 0 {
+                let buf = &input_data.buffers[0];
+                
+                // Check raw bytes at the data pointer
+                let mut raw_sample = [0u8; 16];
+                let mut has_nonzero = false;
+                if !buf.data.is_null() && buf.data_bytes_size >= 16 {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(buf.data as *const u8, raw_sample.as_mut_ptr(), 16);
+                    }
+                    has_nonzero = raw_sample.iter().any(|&b| b != 0);
+                }
+                
+                println!(
+                    "[DEBUG Callback] num_buffers: {}, buf0: channels={}, bytes={}, data_null={}, raw_bytes: {:?}, has_nonzero: {}",
+                    num_buffers,
+                    buf.number_channels,
+                    buf.data_bytes_size,
+                    buf.data.is_null(),
+                    &raw_sample[..8],
+                    has_nonzero
+                );
+            }
+
+            // Try using AVAudioPcmBuf first for proper format handling
             if let Some(view) =
                 av::AudioPcmBuf::with_buf_list_no_copy(&ctx.format, input_data, None)
             {
                 if let Some(data) = view.data_f32_at(0) {
                     process_audio_data(ctx, data);
+                    return os::Status::NO_ERR;
                 }
-            } else if ctx.format.common_format() == av::audio::CommonFormat::PcmF32 {
-                let first_buffer = &input_data.buffers[0];
+            }
+            
+            // Fallback: manually read from buffer 0 (interleaved stereo)
+            let first_buffer = &input_data.buffers[0];
+            if !first_buffer.data.is_null() && first_buffer.data_bytes_size > 0 {
                 let byte_count = first_buffer.data_bytes_size as usize;
                 let float_count = byte_count / std::mem::size_of::<f32>();
-
-                if float_count > 0 && !first_buffer.data.is_null() {
+                if float_count > 0 {
                     let data = unsafe {
                         std::slice::from_raw_parts(first_buffer.data as *const f32, float_count)
                     };
@@ -313,6 +378,16 @@ impl SpeakerInput {
 }
 
 fn process_audio_data(ctx: &mut Ctx, data: &[f32]) {
+    // Debug: Log audio metrics every ~1 second (assuming ~48000 samples/sec)
+    static SAMPLE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = SAMPLE_COUNT.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if count % 48000 < data.len() as u64 {
+        let sum_sq: f32 = data.iter().map(|&x| x * x).sum();
+        let rms = (sum_sq / data.len() as f32).sqrt();
+        let peak = data.iter().map(|&x| x.abs()).fold(0.0f32, f32::max);
+        println!("[macOS Audio Callback] samples: {}, RMS: {:.6}, Peak: {:.6}", data.len(), rms, peak);
+    }
+    
     let buffer_size = data.len();
     let pushed = ctx.producer.push_slice(data);
 

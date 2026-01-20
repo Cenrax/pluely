@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Card, Updater, DragButton, CustomCursor, Button } from "@/components";
 import {
   SystemAudio,
@@ -5,6 +6,7 @@ import {
   AudioVisualizer,
   StatusIndicator,
 } from "./components";
+import { PhoneAssist } from "./components/PhoneAssist";
 import { useApp } from "@/hooks";
 import { useApp as useAppContext } from "@/contexts";
 import { SparklesIcon } from "lucide-react";
@@ -17,6 +19,7 @@ const App = () => {
   const { isHidden, systemAudio } = useApp();
   const { customizable } = useAppContext();
   const platform = getPlatform();
+  const [phoneAssistActive, setPhoneAssistActive] = useState(false);
 
   const openDashboard = async () => {
     try {
@@ -43,7 +46,7 @@ const App = () => {
       >
         <Card className="w-full flex flex-row items-center gap-2 p-2">
           <SystemAudio {...systemAudio} />
-          {systemAudio?.capturing ? (
+          {systemAudio?.capturing && !phoneAssistActive ? (
             <div className="flex flex-row items-center gap-2 justify-between w-full">
               <div className="flex flex-1 items-center gap-2">
                 <AudioVisualizer isRecording={systemAudio?.capturing} />
@@ -62,12 +65,24 @@ const App = () => {
 
           <div
             className={`${
-              systemAudio?.capturing
+              systemAudio?.capturing && !phoneAssistActive
                 ? "hidden w-full fade-out transition-all duration-300"
                 : "w-full flex flex-row gap-2 items-center"
             }`}
           >
             <Completion isHidden={isHidden} />
+            <PhoneAssist 
+              lastTranscription={systemAudio?.lastTranscription}
+              accumulatedTranscription={systemAudio?.accumulatedTranscription}
+              capturing={systemAudio?.capturing}
+              isProcessing={systemAudio?.isProcessing}
+              isPeriodicMode={systemAudio?.isPeriodicMode}
+              periodicChunkCount={systemAudio?.periodicChunkCount}
+              startPeriodicCapture={systemAudio?.startPeriodicCapture}
+              stopPeriodicCapture={systemAudio?.stopPeriodicCapture}
+              clearAccumulatedTranscription={systemAudio?.clearAccumulatedTranscription}
+              onActiveChange={setPhoneAssistActive}
+            />
             <Button
               size={"icon"}
               className="cursor-pointer"
